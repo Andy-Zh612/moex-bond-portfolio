@@ -1,0 +1,12 @@
+*.csv
+!example.csv
+*.xlsx
+*.xls
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.vscode/
+.idea/
+local_settings.py
