@@ -1,25 +1,30 @@
-"""Котировки и графики выплат Мосбиржи, ставка ЦБ и рейтинги Smart-Lab."""
-
-import os
 import re
 from datetime import date, datetime, timedelta
-
 import requests
 from bs4 import BeautifulSoup
+import os
 
 from calculations import _parse_date
 
 
 ISS_BASE = os.getenv("MOEX_ISS_BASE", "https://iss.moex.com/iss").rstrip("/")
+
+
 SMARTLAB_URL = "https://smart-lab.ru/q/bonds/{code}/"
+
+
 CBR_KEYRATE_URL = "https://www.cbr.ru/hd_base/KeyRate/"
+
+
 HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; bond-portfolio-script/1.0)"}
 
-# Кэш рейтингов smart-lab: код бумаги -> рейтинг (или None, если не найден).
+
 _RATING_CACHE = {}
 
-# Соответствие рейтинга уровню риска (национальная шкала, без префикса "ru").
-# Начиная с BBB уровень риска считается высоким.
+
+_KEY_RATE_CACHE = {}
+
+
 RATING_TO_RISK = {
     "AAA": "Низкий", "AA+": "Низкий", "AA": "Низкий", "AA-": "Умеренный",
     "A+": "Повышенный", "A": "Повышенный", "A-": "Повышенный",
@@ -30,18 +35,35 @@ RATING_TO_RISK = {
     "C": "Очень высокий", "D": "Очень высокий",
 }
 
+
 def _get_json(path, params=None):
-    """GET-запрос к ISS MOEX с возвратом JSON."""
+    """Повторяет запрос к ISS при обрыве связи или временной ошибке сервера."""
+    import time
+
     params = dict(params or {})
     params["iss.meta"] = "off"
-    resp = requests.get(f"{ISS_BASE}{path}", params=params,
-                        headers=HTTP_HEADERS, timeout=30)
-    resp.raise_for_status()
-    return resp.json()
+    for attempt in range(4):
+        try:
+            resp = requests.get(f"{ISS_BASE}{path}", params=params,
+                                headers=HTTP_HEADERS, timeout=30)
+            resp.raise_for_status()
+            return resp.json()
+        except requests.HTTPError as exc:
+            if exc.response is None or exc.response.status_code not in (408, 429, 500, 502, 503, 504):
+                raise
+            if attempt == 3:
+                raise
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError,
+                requests.exceptions.JSONDecodeError):
+            if attempt == 3:
+                raise
+        delay = 2 ** attempt
+        print(f"Мосбиржа: сбой запроса {path}, повтор {attempt + 1}/3 через {delay} с")
+        time.sleep(delay)
 
 
 def _find_security(isin):
-    """Возвращает биржевой код, режим торгов, тип бумаги и эмитента."""
+    """Ищет бумагу на бирже по ISIN. Возвращает (secid, primary_board, type)."""
     data = _get_json("/securities.json", {"q": isin})
     block = data.get("securities", {})
     cols = block.get("columns", [])
@@ -129,6 +151,8 @@ def fetch_key_rate():
 
     Ставка парсится со страницы https://www.cbr.ru/hd_base/KeyRate/.
     """
+    if "rate" in _KEY_RATE_CACHE:
+        return _KEY_RATE_CACHE["rate"]
     rate = None
     try:
         resp = requests.get(CBR_KEYRATE_URL, headers=HTTP_HEADERS, timeout=25)
@@ -149,41 +173,80 @@ def fetch_key_rate():
                 rate = max(parsed, key=lambda x: x[0])[1]
     except requests.RequestException:
         rate = None
+    _KEY_RATE_CACHE["rate"] = rate
     return rate
 
 
 def fetch_bondization(secid):
     """Возвращает графики купонов и амортизаций/погашений по бумаге."""
-    data = _get_json(f"/securities/{secid}/bondization.json", {"limit": 100})
-    coupons = [dict(zip(data["coupons"]["columns"], r))
-               for r in data["coupons"]["data"]]
-    amortizations = [dict(zip(data["amortizations"]["columns"], r))
-                     for r in data["amortizations"]["data"]]
-    return coupons, amortizations
+    path = f"/securities/{secid}/bondization.json"
+    result = {"coupons": [], "amortizations": []}
+    for start in range(0, 100000, 100):
+        page = _get_json(path, {"limit": 100, "start": start})
+        for name, items in result.items():
+            block = page[name]
+            rows = [dict(zip(block["columns"], r)) for r in block["data"]]
+            if rows and items and rows[0] == items[0]:
+                raise ValueError(f"{secid}: повтор страницы {name}")
+            items.extend(rows)
+        if all(len(page[k]["data"]) < 100 for k in result):
+            return result["coupons"], result["amortizations"]
+    raise ValueError(f"{secid}: график выплат не загружен полностью")
 
 
-def fetch_ofz_curve(quote_date=None):
-    """Кривая доходности ОФЗ: отсортированный список (дюрация_лет, доходность_%)."""
-    curve = []
+def history_rows(board, day, ticker=""):
+    suffix = "/" + ticker if ticker else ""
+    path = f"/history/engines/stock/markets/bonds/boards/{board}/securities{suffix}.json"
+    start = 0
+    while True:
+        page = _get_json(path, {"from": day.isoformat(), "till": day.isoformat(),
+                                "start": start})
+        block = page["history"]
+        for values in block["data"]:
+            row = dict(zip(block["columns"], values))
+            if _parse_date(row["TRADEDATE"]) == day:
+                yield row
+        start += len(block["data"])
+        if not block["data"] or start >= page["history.cursor"]["data"][0][1]:
+            break
+
+
+def load_comparison(bonds, day):
+    """Текущие количества переоцениваются по историческим ценам с НКД."""
+    if not day:
+        return []
+    for b in bonds:
+        try:
+            row = next(history_rows(b["board"], day, b["secid"]), None)
+            if not row or any(row.get(k) is None for k in
+                              ("WAPRICE", "ACCINT", "FACEVALUE", "YIELDATWAP", "DURATION")):
+                continue
+            price = row["WAPRICE"] * row["FACEVALUE"] / 100 + row["ACCINT"]
+            if price > 0 and row["DURATION"] > 0:
+                b.update(hist_price=price, hist_duration=row["DURATION"] / 365,
+                         hist_yield=row["YIELDATWAP"])
+        except (requests.RequestException, ValueError, KeyError) as exc:
+            print(f"История {b['isin']}: {exc}")
     try:
-        data = _get_json(
-            "/engines/stock/markets/bonds/boards/TQOB/securities.json",
-            {"iss.only": "securities,marketdata",
-             "securities.columns": "SECID,YIELDATPREVWAPRICE,PREVDATE",
-             "marketdata.columns": "SECID,BOARDID,DURATION"},
-        )
-        # Рублёвые ОФЗ-ПД. Исключаем флоатеры, индексируемые и амортизируемые бумаги.
-        yields = {code: y for code, y, day in data["securities"]["data"]
-                  if code.startswith("SU26") and y is not None
-                  and (quote_date is None or _parse_date(day) == quote_date)}
-        for r in data["marketdata"]["data"]:
-            secid, _board, dur_days = r
-            if dur_days and secid in yields:
-                curve.append((dur_days / 365.0, yields[secid]))
-        curve.sort()
-    except (requests.RequestException, KeyError) as exc:
-        print(f"Кривая ОФЗ недоступна ({exc})")
-    return curve
+        return sorted((r["DURATION"] / 365, r["YIELDATWAP"])
+                      for r in history_rows("TQOB", day)
+                      if r["SECID"].startswith("SU26") and r.get("FACEUNIT") in ("RUB", "SUR")
+                      and r.get("DURATION") and r.get("YIELDATWAP") is not None)
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        print(f"История ОФЗ: {exc}")
+        return []
+
+
+def market_quote(row, md):
+    # Цена и доходность должны относиться к одной сделке или одной оценке.
+    day = _parse_date(md.get("TRADEDATE")) or _parse_date(md.get("SYSTIME"))
+    prev = _parse_date(row.get("PREVDATE"))
+    if (day and (not prev or day > prev) and (md.get("LAST") or 0) > 0
+            and md.get("NUMTRADES", 1) != 0):
+        return md["LAST"], md.get("YIELD"), day, "Последняя сделка"
+    if (row.get("PREVWAPRICE") or 0) > 0:
+        return row["PREVWAPRICE"], row.get("YIELDATPREVWAPRICE"), prev, "Оценка прошлой сессии"
+    return row.get("PREVPRICE") or row.get("PREVLEGALCLOSEPRICE"), None, prev, "Только цена"
 
 
 def fetch_bond(isin):
@@ -212,20 +275,17 @@ def fetch_bond(isin):
             print(f"  ! {isin}: нет данных по режиму торгов")
             return bond
 
-        # Доходность к погашению и дюрация: из marketdata нужного режима торгов.
-        ytm = row.get("YIELDATPREVWAPRICE")
-        duration_days = None
-        md_cols = data["marketdata"]["columns"]
-        for md_row in data["marketdata"]["data"]:
-            md = dict(zip(md_cols, md_row))
-            if md.get("BOARDID") == row.get("BOARDID"):
-                if ytm is None and md.get("YIELD"):
-                    ytm = md["YIELD"]
-                duration_days = md.get("DURATION")
-                break
+        md = next((dict(zip(data["marketdata"]["columns"], values))
+                   for values in data["marketdata"]["data"]
+                   if values[data["marketdata"]["columns"].index("BOARDID")] == row["BOARDID"]), {})
+        duration_days = md.get("DURATION")
+        price_pct, ytm, day, source = market_quote(row, md)
+        bond.update(price_date=day, price_source=source,
+                    settlement=_parse_date(row.get("SETTLEDATE")))
 
         bond["name"] = row.get("SHORTNAME") or row.get("SECNAME") or secid
         bond["secid"] = secid
+        bond["board"] = row["BOARDID"]
         bond["quote_date"] = _parse_date(row.get("PREVDATE"))
         bond["prev_yield"] = row.get("YIELDATPREVWAPRICE")
         bond["ytm"] = ytm
@@ -244,9 +304,6 @@ def fetch_bond(isin):
             bond["duration"] = round(duration_days / 365.0, 2)
 
         # Цена за одну бумагу, ₽: цена в % от номинала + накопленный купон (НКД).
-        price_pct = row.get("PREVPRICE")
-        if price_pct is None:
-            price_pct = row.get("PREVLEGALCLOSEPRICE")
         face = bond["facevalue"]
         nkd = row.get("ACCRUEDINT")
         if price_pct is not None and face is not None:
@@ -265,14 +322,16 @@ def fetch_bond(isin):
             bond["issuename"] = params.get("ISSUENAME")
             spread = params.get("COUPON_BENCHMARK_SPREAD")
             bond["spread"] = float(spread) if spread not in (None, "") else None
-        except (requests.RequestException, KeyError, ValueError) as exc:
-            print(f"{isin}: параметры купона недоступны ({exc})")
+        except (requests.RequestException, KeyError, ValueError):
+            pass
 
+        # Графики купонов и амортизаций/погашений.
         try:
             bond["coupons"], bond["amortizations"] = fetch_bondization(secid)
-        except (requests.RequestException, KeyError) as exc:
-            print(f"{isin}: график выплат недоступен ({exc})")
+        except (requests.RequestException, KeyError):
+            pass
 
+        # Рейтинг: ОФЗ (AAA) -> smart-lab -> "н/д".
         is_ofz = sec_type == "ofz_bond" or str(row.get("SECID", "")).startswith("SU")
         rating = "AAA" if is_ofz else None
         if not rating:
@@ -303,3 +362,45 @@ def index_snapshot(code, today, quote_date=None):
     except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
         print(f"{code}: {exc}")
     return None
+
+
+def fetch_fund(code, qty, entry):
+    """Цена за пай в рублях. Расходы УК уже отражены в цене."""
+    data = _get_json(f"/engines/stock/markets/shares/securities/{code}.json")
+
+    def main_board(key):
+        table = data[key]
+        for values in table["data"]:
+            row = dict(zip(table["columns"], values))
+            if row.get("BOARDID") == "TQBR" and row.get("SECID") == code:
+                return row
+        return {}
+
+    sec, md = main_board("securities"), main_board("marketdata")
+    day = _parse_date(md.get("TRADEDATE") or md.get("SYSTIME"))
+    prev = _parse_date(sec.get("PREVDATE"))
+    live = (day and (not prev or day > prev) and (md.get("NUMTRADES") or 0) > 0
+            and (md.get("LAST") or 0) > 0)
+    price = md["LAST"] if live else sec.get("PREVPRICE")
+    if not live:
+        day = prev
+    if not day or not price or price <= 0:
+        raise ValueError(f"{code}: нет цены пая или даты. Книга не обновлена.")
+    fund = dict(code=code, qty=qty, entry=entry, price=price, day=day,
+                settlement=_parse_date(sec.get("SETTLEDATE")), value=qty * price,
+                source="Сделка" if live else "Прошлая сессия", annual=None)
+    target = day - timedelta(days=90)
+    try:
+        table = _get_json(f"/history/engines/stock/markets/shares/boards/TQBR/securities/{code}.json",
+                          {"from": (target - timedelta(days=10)).isoformat(),
+                           "till": target.isoformat()})["history"]
+        for values in reversed(table["data"]):
+            row = dict(zip(table["columns"], values))
+            start = _parse_date(row.get("TRADEDATE"))
+            if start and start <= target and (row.get("CLOSE") or 0) > 0:
+                fund.update(start=start, base=row["CLOSE"],
+                            annual=(price / row["CLOSE"]) ** (365 / (day - start).days) - 1)
+                break
+    except (requests.RequestException, KeyError, ValueError) as exc:
+        print(f"{code}: нет истории для годового сценария ({exc})")
+    return fund

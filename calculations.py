@@ -1,10 +1,8 @@
-"""Денежные потоки, доходности и сопоставление с ОФЗ-ПД."""
-
 import math
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 
-from settings import MARKET_EXIT_PRICES, OFFER_PAYMENTS, OFFER_PRICES
+from settings import MARKET_EXIT_PRICES, OFFER_PAYMENTS, OFFER_PRICES, OFFER_RATE
 
 
 def _days_in_year(year):
@@ -26,10 +24,10 @@ def interp_ofz_yield(curve, duration):
     """Линейная интерполяция доходности ОФЗ по дюрации (или None)."""
     if not curve or duration is None:
         return None
-    if duration <= curve[0][0]:
+    if not curve[0][0] <= duration <= curve[-1][0]:
+        return None
+    if duration == curve[0][0]:
         return curve[0][1]
-    if duration >= curve[-1][0]:
-        return curve[-1][1]
     for (d1, y1), (d2, y2) in zip(curve, curve[1:]):
         if d1 <= duration <= d2:
             if d2 == d1:
@@ -49,7 +47,7 @@ def _face_at(bond, on_date):
     face = bond.get("facevalue")
     if face is None:
         return None
-    today = date.today()
+    today = (bond.get("settlement") or date.today())
     for a in bond["amortizations"]:
         d = _parse_date(a.get("amortdate"))
         if d and today < d <= on_date and a.get("value_rub"):
@@ -89,7 +87,7 @@ def annual_coupon_rub(bond, key_rate):
     Если ставка известна (в % от номинала), переводим её в рубли с учётом
     текущего непогашенного номинала — это важно для амортизируемых выпусков.
     """
-    face = _face_at(bond, date.today())
+    face = _face_at(bond, (bond.get("settlement") or date.today()))
     rate = _coupon_rate_percent(bond, key_rate)
     if rate is not None and face is not None:
         return rate / 100 * face
@@ -128,12 +126,12 @@ def _dated_coupons(bond, key_rate, start, end):
             value = None
         kind = "Купон"
         if value is None and d >= date.today() and period_start and period_start < d:
-            rate = coupon.get("valueprc")
+            rate = coupon.get("valueprc") or None
             if not rate and bond.get("benchmark") == "RREFKEYR":
                 rate = None
                 if key_rate is not None and bond.get("spread") is not None:
                     rate = key_rate + bond["spread"]
-            elif rate is None and not bond.get("benchmark"):
+            elif rate is None and not bond.get("benchmark") and bond.get("coupon_percent"):
                 if not bond.get("offer") or d <= bond["offer"]:
                     rate = bond.get("coupon_percent")
             face = _face_at(bond, d - timedelta(days=1))
@@ -170,7 +168,7 @@ def _residual_accrued_coupon(bond, key_rate, exit_date):
 
 def redemption_schedule(bond):
     """Будущие выплаты тела без предположения об исполнении оферты."""
-    today = date.today()
+    today = (bond.get("settlement") or date.today())
     remaining = bond.get("facevalue")
     if not remaining:
         return []
@@ -198,9 +196,9 @@ def _planned_exit(bond):
     nominal = bond.get("facevalue")
     fully_repaid = schedule and sum(value for _, value in schedule) >= nominal - 0.005
     maturity = schedule[-1][0] if fully_repaid else bond.get("maturity")
-    maturity = maturity if maturity and maturity > date.today() else None
+    maturity = maturity if maturity and maturity > (bond.get("settlement") or date.today()) else None
     offer = bond.get("offer")
-    if offer and offer > date.today() and (maturity is None or offer < maturity):
+    if offer and offer > (bond.get("settlement") or date.today()) and (maturity is None or offer < maturity):
         return offer, True
     return maturity, False
 
@@ -237,15 +235,15 @@ def _xirr(flows):
     return round(math.expm1((low + high) / 2) * 100, 2)
 
 
-def net_xirr(bond, key_rate, tax_rate=0.13, buy_fee=0.003,
+def net_cashflows(bond, key_rate, tax_rate=0.13, buy_fee=0.003,
                     exit_fee=0.0, offer_fixed_fee=0.0, exit_mode="planned"):
-    """Расчётная доходность после НДФЛ и комиссий для покупки по текущей цене."""
+    """Датированные потоки одной бумаги с комиссиями и расчётным налогом."""
     clean = bond.get("clean_price")
     dirty = bond.get("price")
     nominal = bond.get("facevalue")
     exit_date, is_offer = _planned_exit(bond)
-    today = date.today()
-    if not clean or not dirty or not nominal or not exit_date:
+    today = bond.get("settlement", date.today())
+    if not today or not clean or not dirty or not nominal or not exit_date:
         return None
     offer_payment = OFFER_PAYMENTS.get((bond.get("isin"), exit_date))
     if not (is_offer and exit_mode == "planned"):
@@ -262,28 +260,21 @@ def net_xirr(bond, key_rate, tax_rate=0.13, buy_fee=0.003,
         return None
 
     buy_commission = clean * buy_fee
-    paid_nkd = max(0.0, dirty - clean)
-    coupon_nkd_offset = 0.0
+    # Удержание с полного купона. НКД входит в расходы при возврате тела.
     flows = defaultdict(float, {today: -(dirty + buy_commission)})
     annual_base = defaultdict(float)
     withheld = defaultdict(float)
-    first_coupon = True
     for d, value, _ in _dated_coupons(bond, key_rate, today + timedelta(days=1), exit_date):
         if value is None:
             return None
-        taxable_coupon = value
-        if first_coupon and value:
-            coupon_nkd_offset = min(value, paid_nkd)
-            taxable_coupon -= coupon_nkd_offset
-            first_coupon = False
-        tax = taxable_coupon * tax_rate
-        annual_base[d.year] += taxable_coupon
+        tax = value * tax_rate
+        annual_base[d.year] += value
         withheld[d.year] += tax
         flows[d] += value - tax
 
     principal = [(d, value) for d, value in redemption_schedule(bond) if d <= exit_date]
     remaining = max(0.0, round(nominal - sum(value for _, value in principal), 2))
-    basis = dirty + buy_commission - coupon_nkd_offset
+    basis = dirty + buy_commission
     for d, value in principal:
         flows[d] += value
         annual_base[d.year] += value - basis * value / nominal
@@ -307,6 +298,8 @@ def net_xirr(bond, key_rate, tax_rate=0.13, buy_fee=0.003,
             if nkd is None:
                 return None
             exit_proceeds = remaining * percent / 100 + nkd
+        offer_body = exit_proceeds if offer_payment else remaining * percent / 100
+        exit_proceeds -= offer_body * OFFER_RATE
         exit_proceeds -= offer_fixed_fee / max(bond.get("quantity") or 1, 1)
     elif remaining > 0:
         return None
@@ -319,7 +312,25 @@ def net_xirr(bond, key_rate, tax_rate=0.13, buy_fee=0.003,
     for year, base in annual_base.items():
         settlement = max(d for d in flows if d.year == year)
         flows[settlement] += withheld[year] - max(0.0, base) * tax_rate
-    return _xirr(flows)
+    return flows
+
+
+def net_real_return(bond, key_rate, *args, **kwargs):
+    return _xirr(net_cashflows(bond, key_rate, *args, **kwargs) or {})
+
+
+def portfolio_xirr(bonds):
+    combined = defaultdict(float)
+    active = [b for b in bonds if b["quantity"] > 0]
+    if len({b.get("settlement") for b in active}) != 1:
+        return None
+    for b in active:
+        if not b.get("net_flows"):
+            return None
+        for day, amount in b["net_flows"].items():
+            combined[day] += amount * b["quantity"]
+    return _xirr(combined)
+
 
 def build_coupon_flow(bonds, key_rate, start, end):
     """Денежный поток купонов и амортизаций в интервале дат [start, end].
@@ -338,7 +349,7 @@ def build_coupon_flow(bonds, key_rate, start, end):
                     "total": round(value * qty, 2),
                 })
 
-        schedule = redemption_schedule(bond)
+        schedule = redemption_schedule(dict(bond, settlement=date.today()))
         fully_repaid = schedule and sum(value for _, value in schedule) >= bond["facevalue"] - 0.005
         for i, (d, value) in enumerate(schedule):
             if start <= d <= end:
@@ -356,8 +367,30 @@ def build_coupon_flow(bonds, key_rate, start, end):
 
 def common_quote_date(bonds):
     dates = {b.get("quote_date") for b in bonds if b.get("quantity", 0) > 0}
-    if len(dates) == 1 and all(b.get("prev_yield") is not None for b in bonds if b.get("quantity", 0) > 0):
+    if len(dates) == 1:
         day = dates.pop()
         if day and 0 <= (date.today() - day).days <= 10:
             return day
     return None
+
+
+def account_rate(bonds, funds, tax_rate, stream="hold", shift=0.0):
+    """Сценарная продажа паёв через 365 дней. Купоны БПИФ не начисляются."""
+    active = [b for b in bonds if b["quantity"]]
+    days = {b.get("settlement") for b in active} | {f["settlement"] for f in funds}
+    if len(days) != 1 or None in days or not active:
+        return None
+    day = days.pop()
+    flows = defaultdict(float)
+    for b in active:
+        if not b.get(stream):
+            return None
+        for t, amount in b[stream].items():
+            flows[t] += amount * b["quantity"]
+    for f in funds:
+        if f["annual"] is None or abs((day - f["day"]).days) > 10:
+            return None
+        growth = max(-1, f["annual"] + shift)
+        flows[day] -= f["value"]
+        flows[day + timedelta(days=365)] += f["value"] * (1 + growth - max(growth, 0) * tax_rate)
+    return _xirr(flows)

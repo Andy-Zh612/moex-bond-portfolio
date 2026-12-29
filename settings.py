@@ -1,16 +1,37 @@
-"""Ставки задаются долями единицы. Денежные суммы указаны в рублях."""
+FUND_CODES = {"AKMM", "AKFB"}
+
 
 TAX_RATE = 0.13
-BUY_FEE_RATE = 0.003
-EXIT_FEE_RATE = 0.0
-OFFER_FIXED_FEE = 0.0
 
-# Для сценария продажи задайте "market" и чистую цену за бумагу по ISIN.
+
+BUY_FEE_RATE = 0.003      # комиссия брокера за покупку, 0,3% от чистой цены
+
+
+EXIT_FEE_RATE = 0.0       # комиссия за выход; берётся ТОЛЬКО в режиме продажи
+
+
+OFFER_RATE = BUY_FEE_RATE
+
+
+INSTRUCTION_FEE = 550.0
+
+
+OFFER_FIXED_FEE = 0.0     # фиксированная плата за оферту, ₽ на выпуск
+
+
 EXIT_MODE = "planned"
-MARKET_EXIT_PRICES = {}
-OFFER_PRICES = {}  # Цена выкупа в процентах от номинала.
 
-# (ISIN, дата оферты) -> (последний купон, выплата в рублях, без доп. НКД).
-# Заполняйте по уведомлению эмитента или депозитария.
+
+MARKET_EXIT_PRICES = {}
+
+
+OFFER_PRICES = {}
+
+
 OFFER_PAYMENTS = {}
-ANALYTICS_ISSUERS = {}  # ISIN -> единое название эмитента для разных серий.
+
+
+AVG_DEPOSIT_RATE = 13.0
+
+
+ANALYTICS_ISSUERS = {}

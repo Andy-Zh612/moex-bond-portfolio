@@ -80,15 +80,15 @@ class PortfolioTests(unittest.TestCase):
     def test_ofz_interpolation_and_boundaries(self):
         curve = [(1.0, 15.0), (3.0, 14.0)]
         self.assertEqual(interp_ofz_yield(curve, 1.5), 14.75)
-        self.assertEqual(interp_ofz_yield(curve, 0.5), 15.0)
-        self.assertEqual(interp_ofz_yield(curve, 4.0), 14.0)
+        self.assertIsNone(interp_ofz_yield(curve, 0.5))
+        self.assertIsNone(interp_ofz_yield(curve, 4.0))
         self.assertIsNone(interp_ofz_yield([], 1.5))
 
     def test_only_open_positions_need_comparable_quotes(self):
         day = date.today() - timedelta(days=2)
         bond = {"quantity": 1, "quote_date": day, "prev_yield": 14.5}
         self.assertEqual(common_quote_date([bond, {"quantity": 0}]), day)
-        self.assertIsNone(common_quote_date([bond, dict(bond, prev_yield=None)]))
+        self.assertEqual(common_quote_date([bond, dict(bond, prev_yield=None)]), day)
         self.assertIsNone(common_quote_date([bond, dict(bond, quote_date=date.today())]))
         self.assertIsNone(common_quote_date([dict(bond, quote_date=day - timedelta(days=15))]))
 
@@ -115,7 +115,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(count, 0)
         sheet = book["Купонный поток"]
         for col in "GIJK":
-            self.assertEqual(sheet[f"{col}{total}"].value, f"=SUM(${col}${total-1}:${col}${total-1})")
+            self.assertEqual(sheet[f"{col}{total}"].value, 0)
 
 
 if __name__ == "__main__":

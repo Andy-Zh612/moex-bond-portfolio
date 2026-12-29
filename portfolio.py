@@ -7,9 +7,9 @@ import re
 from pathlib import Path
 
 from calculations import common_quote_date
-from market import fetch_bond, fetch_key_rate, fetch_ofz_curve
+from market import _KEY_RATE_CACHE, fetch_bond, fetch_fund, fetch_key_rate, load_comparison
 from report import build_workbook
-from settings import TAX_RATE
+from settings import AVG_DEPOSIT_RATE, FUND_CODES, TAX_RATE
 
 
 def position_input(isin, value):
@@ -46,7 +46,7 @@ def load_positions(path):
             raise ValueError("Нужен заголовок isin;quantity;entry_pct")
         for row in reader:
             isin = row["isin"].strip().upper()
-            if not re.fullmatch(r"[A-Z]{2}[A-Z0-9]{9}[0-9]", isin):
+            if isin not in FUND_CODES and not re.fullmatch(r"[A-Z]{2}[A-Z0-9]{9}[0-9]", isin):
                 raise ValueError(f"Строка {reader.line_num}: проверьте ISIN")
             if isin in positions:
                 raise ValueError(f"Повторный ISIN {isin}. Объедините позиции.")
@@ -77,7 +77,11 @@ def main():
         parser.error(str(exc))
 
     bonds = []
+    funds = []
     for isin, (quantity, entry) in positions.items():
+        if isin in FUND_CODES:
+            funds.append(fetch_fund(isin, quantity, entry))
+            continue
         bond = fetch_bond(isin.strip())
         bond["quantity"] = quantity
         bond["entry_pct"] = entry
@@ -85,14 +89,17 @@ def main():
               f"YTM={bond['ytm']} | рейтинг={bond['rating']} | риск={bond['risk']}")
         bonds.append(bond)
 
+    if not bonds:
+        parser.error("Нужна хотя бы одна облигация")
+    _KEY_RATE_CACHE.clear()
     key_rate = fetch_key_rate()
     if key_rate is None and any(b.get("benchmark") == "RREFKEYR" for b in bonds):
         raise ValueError("Книга не обновлена. ЦБ не вернул ставку для флоатеров.")
     quote_date = common_quote_date(bonds)
-    ofz_curve = fetch_ofz_curve(quote_date) if quote_date else []
+    ofz_curve = load_comparison(bonds, quote_date)
     print(f"Дата котировок: {quote_date} | Ключевая ставка: {key_rate}% | ОФЗ-ПД: {len(ofz_curve)} точек")
 
-    saved = build_workbook(bonds, str(args.output), key_rate, TAX_RATE, ofz_curve)
+    saved = build_workbook(bonds, str(args.output), key_rate, AVG_DEPOSIT_RATE, TAX_RATE, ofz_curve, funds)
     print(f"\nГотово: {saved} ({len(bonds)} выпусков)")
 
 
